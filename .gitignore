@@ -1,0 +1,16 @@
+# build artifacts
+*.o
+*.obj
+.tmp/
+build/
+dist/
+
+# local-only docs (internal engineering notes — never publish)
+docs/DESIGN.md
+docs/INTERNAL.md
+
+# tooling
+.vs/
+.vscode/
+.idea/
+__pycache__/
