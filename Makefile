@@ -15,14 +15,15 @@ OBJ := wsusbof.$(ARCH).o
 # then falls back to C:\WINDOWS for temps and dies on permissions.
 # Re-export a project-local temp at recipe level.
 BUILDTMP := $(CURDIR)/.tmp
+$(shell mkdir -p $(BUILDTMP) 2>/dev/null)
 XCC = TMP="$(BUILDTMP)" TEMP="$(BUILDTMP)" TMPDIR="$(BUILDTMP)" $(CC)
 
 all: $(OBJ)
 
-wsusbof.x64.o: src/bofs/wsusbof.c src/common/beacon.h src/tds/tds.h
+wsusbof.x64.o: src/bofs/wsusbof.c src/tds/tds.c src/tds/tds.h src/tds/tds_internal.h src/common/beacon.h
 	$(XCC) $(CFLAGS) -c $< -o $@
 
-wsusbof.x86.o: src/bofs/wsusbof.c src/common/beacon.h src/tds/tds.h
+wsusbof.x86.o: src/bofs/wsusbof.c src/tds/tds.c src/tds/tds.h src/tds/tds_internal.h src/common/beacon.h
 	$(XCC) $(CFLAGS) -c $< -o $@
 
 # Pre-deployment gate: no CRT symbols leaked, no .bss globals,

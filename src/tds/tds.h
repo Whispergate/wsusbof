@@ -17,6 +17,7 @@
 /* ---- packet types ([MS-TDS] packet header, byte 0) ---- */
 #define TDS_PKT_SQLBATCH  0x01
 #define TDS_PKT_RPC       0x03
+#define TDS_PKT_TABULAR   0x04   /* responses carrying token streams */
 #define TDS_PKT_ATTENTION 0x06
 #define TDS_PKT_LOGIN7    0x10
 #define TDS_PKT_SSPI      0x11
@@ -86,6 +87,10 @@ typedef struct tds_result {
     tds_msg *infos;      /* INFO tokens */
     unsigned int done_status;   /* DONE flags: 0x10 = error, 0x100 = more */
     unsigned long row_count;    /* from DONE(DONEPROC) if provided */
+    char *cells[16];            /* last row's values as ANSI text; NULL if
+                                 * column is NULL / absent. Only the column
+                                 * types listed in tds_internal.h are
+                                 * supported (strings + small ints). */
 } tds_result;
 
 /* ---- lifecycle ----
@@ -98,7 +103,9 @@ void tds_close(tds_conn *c);
 const char *tds_last_error(tds_conn *c);
 
 /* ---- execute ---- */
-/* sql is UTF-16LE (TDS wire encoding for batch text). */
+/* sql is UTF-16LE (TDS wire encoding for batch text).
+ * On SQL errors returns TDS_ERR_SQLERROR but still populates *out so the
+ * caller can print the SQL error text — free *out whenever non-NULL. */
 int  tds_sqlbatch(tds_conn *c, const unsigned short *sql, tds_result **out);
 void tds_result_free(tds_result *r);
 
