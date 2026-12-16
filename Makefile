@@ -20,10 +20,10 @@ XCC = TMP="$(BUILDTMP)" TEMP="$(BUILDTMP)" TMPDIR="$(BUILDTMP)" $(CC)
 
 all: $(OBJ)
 
-wsusbof.x64.o: src/bofs/wsusbof.c src/tds/tds.c src/tds/tds.h src/tds/tds_internal.h src/common/beacon.h
+wsusbof.x64.o: src/bofs/wsusbof.c src/tds/tds.c src/tds/tds.h src/common/beacon.h
 	$(XCC) $(CFLAGS) -c $< -o $@
 
-wsusbof.x86.o: src/bofs/wsusbof.c src/tds/tds.c src/tds/tds.h src/tds/tds_internal.h src/common/beacon.h
+wsusbof.x86.o: src/bofs/wsusbof.c src/tds/tds.c src/tds/tds.h src/common/beacon.h
 	$(XCC) $(CFLAGS) -c $< -o $@
 
 # Pre-deployment gate: no CRT symbols leaked, no .bss globals,
@@ -35,7 +35,10 @@ check: $(OBJ)
 	@echo "--- relocations:"
 	@objdump -r $(OBJ) | awk 'NR>2 {print $$2}' | sort | uniq -c
 
-clean:
-	rm -f wsusbof.x64.o wsusbof.x86.o
+adaptix: $(OBJ)
+	cp $(OBJ) adaptix/$(OBJ)
 
-.PHONY: all check clean
+clean:
+	rm -f wsusbof.x64.o wsusbof.x86.o adaptix/wsusbof.x64.o adaptix/wsusbof.x86.o
+
+.PHONY: all check adaptix clean

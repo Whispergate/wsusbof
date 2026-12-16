@@ -42,6 +42,8 @@ Requires mingw-w64:
 ```sh
 make            # -> wsusbof.x64.o (add ARCH=x86 if you have the i686 toolchain)
 make check      # objdump gate: no CRT symbols, no .bss, sane relocations
+make adaptix    # copy the object beside adaptix/wsusbof.axs
+python3 -m unittest discover -s tests -v  # offline TDS regressions
 ```
 
 ## Clean-room policy

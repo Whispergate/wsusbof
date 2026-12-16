@@ -1,20 +1,10 @@
-/*
- * tds.h — minimal TDS 7.4 client, clean-room implemented from the
- * [MS-TDS] open specification (Microsoft Open Specifications).
- *
- * Scope: exactly what a WSUS SUSDB injection needs. No ODBC, no OLE DB,
- * no .NET — raw wire. See docs/DESIGN.md for the clean-room contract.
- *
- * NOTHING in this header is derived from another implementation. Where a
- * constant is marked "verify", confirm against the spec text during
- * implementation of the corresponding .c file.
- */
+/* Minimal TDS 7.4 client API for WSUS SUSDB operations. */
 #ifndef WSUSBOF_TDS_H
 #define WSUSBOF_TDS_H
 
 #define TDS_BUFLEN_DEFAULT 4096
 
-/* ---- packet types ([MS-TDS] packet header, byte 0) ---- */
+/* ---- packet types (TDS packet header, byte 0) ---- */
 #define TDS_PKT_SQLBATCH  0x01
 #define TDS_PKT_RPC       0x03
 #define TDS_PKT_TABULAR   0x04   /* responses carrying token streams */
@@ -54,6 +44,7 @@
 #define TDS_TOK_ERROR        0xAA
 #define TDS_TOK_INFO         0xAB
 #define TDS_TOK_LOGINACK     0xAD
+#define TDS_TOK_SSPI         0xED
 #define TDS_TOK_ENVCHANGE    0xE3
 #define TDS_TOK_ROW          0xD1
 #define TDS_TOK_NBCROW       0xD2
@@ -85,13 +76,15 @@ typedef struct tds_msg {
 typedef struct tds_result {
     tds_msg *errors;     /* ERROR tokens, severity > 0 */
     tds_msg *infos;      /* INFO tokens */
-    unsigned int done_status;   /* DONE flags: 0x10 = error, 0x100 = more */
+    unsigned int done_status;   /* DONE flags: 0x02 = error, 0x01 = more */
     unsigned long row_count;    /* from DONE(DONEPROC) if provided */
     char *cells[16];            /* last row's values as ANSI text; NULL if
-                                 * column is NULL / absent. Only the column
-                                 * types listed in tds_internal.h are
-                                 * supported (strings + small ints). */
+                                 * a column is NULL or absent. */
 } tds_result;
+
+/* Called once per parsed row (streaming). res->cells holds that row's
+ * values; ownership stays with the result — print, don't free. */
+typedef void (*tds_row_cb)(tds_result *res, unsigned int ncols);
 
 /* ---- lifecycle ----
  * Transports: local WID named pipe (CreateFile, no winsock) or TCP
@@ -105,8 +98,9 @@ const char *tds_last_error(tds_conn *c);
 /* ---- execute ---- */
 /* sql is UTF-16LE (TDS wire encoding for batch text).
  * On SQL errors returns TDS_ERR_SQLERROR but still populates *out so the
- * caller can print the SQL error text — free *out whenever non-NULL. */
-int  tds_sqlbatch(tds_conn *c, const unsigned short *sql, tds_result **out);
+ * caller can print the SQL error text — free *out whenever non-NULL.
+ * row_cb (optional) streams each parsed row. */
+int  tds_sqlbatch(tds_conn *c, const unsigned short *sql, tds_result **out, tds_row_cb row_cb);
 void tds_result_free(tds_result *r);
 
 #endif /* WSUSBOF_TDS_H */
