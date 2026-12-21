@@ -38,7 +38,14 @@ check: $(OBJ)
 adaptix: $(OBJ)
 	cp $(OBJ) adaptix/$(OBJ)
 
-clean:
-	rm -f wsusbof.x64.o wsusbof.x86.o adaptix/wsusbof.x64.o adaptix/wsusbof.x86.o
+# native unit test (dev box only — never shipped): exercises sbuf/guid/b64/
+# html-encode/hash_file against reference vectors, with stubbed Beacon+DFR.
+unittest:
+	TMP="$(BUILDTMP)" TEMP="$(BUILDTMP)" TMPDIR="$(BUILDTMP)" $(CC) -Isrc/common -Isrc/tds \
+	    tests/test_step2.c -o .tmp/test_step2.exe -ladvapi32 -lbcrypt -lrpcrt4 -lsecur32 && \
+	    .tmp/test_step2.exe
 
-.PHONY: all check adaptix clean
+clean:
+	rm -f wsusbof.x64.o wsusbof.x86.o adaptix/wsusbof.x64.o adaptix/wsusbof.x86.o .tmp/test_step2.exe test_payload.bin
+
+.PHONY: all check adaptix unittest clean

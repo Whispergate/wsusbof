@@ -13,7 +13,7 @@
 #include "beacon.h"
 #include "tds.h"
 
-#define TDS_MAX_COLS 16
+#define TDS_MAX_COLS 32
 
 /* growable byte buffer */
 typedef struct {
@@ -36,6 +36,7 @@ typedef struct {
     unsigned char type;
     unsigned short size;
     unsigned char fixed;
+    unsigned char plp;      /* (MAX) types: PLP chunked value encoding */
 } tds_col;
 
 typedef struct {
@@ -734,8 +735,11 @@ static tds_msg *parse_msg_token(const unsigned char *p, size_t len)
 /* COLMETADATA: Count(2, 0xFFFF = none), per column: UserType(4) Flags(2)
  * TypeInfo(token(1) + params). Supported parameter shapes:
  *   0xA7/0xE7/0xAF/0xEF (var/char families): maxlen(2) + collation(5)
- *   0x26 INTN / 0x68 BITN / 0x7F BIGINTN: size(1)
- *   0x38 INT4 / 0x34 INT2 / 0x30 TINYINT / 0x3B BIT: fixed sizes
+ *   0xAD/0xA5 (big binary/varbinary): maxlen(2)
+ *   0x26 INTN / 0x68 BITN / 0x6D FLOATN / 0x6E MONEYN / 0x6F DATETIMEN: size(1)
+ *   0x6A DECIMALN / 0x6C NUMERICN: size(1) + precision(1) + scale(1)
+ *   0x24 GUID / 0x7F INT8 / 0x38 INT4 / 0x34 INT2 / 0x30 INT1 / 0x3B BIT /
+ *   0x3D DATETIME / 0x3A DATETIME4: fixed sizes, no parameter bytes
  */
 static int parse_colmetadata(const unsigned char *p, size_t avail, tds_meta *meta, size_t *consumed)
 {
@@ -758,26 +762,43 @@ static int parse_colmetadata(const unsigned char *p, size_t avail, tds_meta *met
         case 0xA7: case 0xE7: case 0xAF: case 0xEF:   /* char families: maxlen(2) + collation(5) */
             if (i + 7 > avail) return TDS_ERR_PROTOCOL;
             meta->cols[ci].size = get_le16(p);
+            if (meta->cols[ci].size == 0xFFFF)        /* (MAX): PLP chunked values */
+                meta->cols[ci].plp = 1;
             p += 7; i += 7;
             break;
         case 0xAD: case 0xA5:                        /* BIGBINARY/BIGVARBINARY: maxlen(2), no collation */
             if (i + 2 > avail) return TDS_ERR_PROTOCOL;
             meta->cols[ci].size = get_le16(p);
+            if (meta->cols[ci].size == 0xFFFF)        /* varbinary(max): PLP chunked values */
+                meta->cols[ci].plp = 1;
             p += 2; i += 2;
             break;
-        case 0x26: case 0x68:                     /* INTN/BITN */
-        case 0x6F: case 0x6A: case 0x1C:             /* DATETIMEN/MONEYN/BINARYN */
+        case 0x26: case 0x68:                     /* INTN/BITN: size(1) */
+        case 0x6D: case 0x6E: case 0x6F:         /* FLOATN/MONEYN/DATETIMEN: size(1) */
+        case 0x24:                                /* GUID: BYTELEN_TYPE — size(1), always 16 */
+        case 0x28: case 0x29:                    /* DATEN/TIMEN: scale(1) */
+        case 0x2A: case 0x2B:                    /* DATETIME2N/DATETIMEOFFSN: scale(1) */
+        case 0x2F: case 0x27: case 0x2D: case 0x25: /* legacy char/varchar/binary: size(1) */
             if (i + 1 > avail) return TDS_ERR_PROTOCOL;
             meta->cols[ci].fixed = *p++;
             i++;
             break;
+        case 0x6A: case 0x6C:                    /* DECIMALN/NUMERICN: size+prec+scale */
+            if (i + 3 > avail) return TDS_ERR_PROTOCOL;
+            meta->cols[ci].fixed = *p;
+            p += 3; i += 3;
+            break;
         case 0x7F: meta->cols[ci].fixed = 8; break; /* INT8 */
-        case 0x24: meta->cols[ci].fixed = 16; break; /* GUID */
+        case 0x32: meta->cols[ci].fixed = 1; break;  /* BIT */
+        case 0x3B: meta->cols[ci].fixed = 4; break;  /* FLT4 */
+        case 0x3E: meta->cols[ci].fixed = 8; break;  /* FLT8 */
+        case 0x3C: meta->cols[ci].fixed = 8; break;  /* MONEY */
+        case 0x7A: meta->cols[ci].fixed = 4; break;  /* MONEY4 */
         case 0x3D: meta->cols[ci].fixed = 8;  break;  /* DATETIME */
         case 0x3A: meta->cols[ci].fixed = 4;  break;  /* DATETIM4 */
         case 0x38: meta->cols[ci].fixed = 4; break;
         case 0x34: meta->cols[ci].fixed = 2; break;
-        case 0x30: case 0x3B: meta->cols[ci].fixed = 1; break;
+        case 0x30: meta->cols[ci].fixed = 1; break;
         default:
             return TDS_ERR_PROTOCOL;
         }
@@ -815,19 +836,136 @@ static void set_cell(tds_result *res, unsigned int ci, char *txt)
     res->cells[ci] = txt;
 }
 
-/* ROW (0xD1): per column, size-prefixed (2-byte len) or fixed bytes.
+/* uniqueidentifier wire bytes -> canonical dashed string (heap-owned) */
+static char *guid_alloc(const unsigned char *d)
+{
+    static const char hx[] = "0123456789abcdef";
+    char *txt = (char *)xmalloc(37);
+    unsigned int v;
+    int i, j = 0;
+    if (!txt) return NULL;
+
+    v = get_le32(d);
+    for (i = 28; i >= 0; i -= 4) txt[j++] = hx[(v >> i) & 0xF];
+    txt[j++] = '-';
+    v = get_le16(d + 4);
+    for (i = 12; i >= 0; i -= 4) txt[j++] = hx[(v >> i) & 0xF];
+    txt[j++] = '-';
+    v = get_le16(d + 6);
+    for (i = 12; i >= 0; i -= 4) txt[j++] = hx[(v >> i) & 0xF];
+    txt[j++] = '-';
+    for (i = 8; i < 10; i++) { txt[j++] = hx[d[i] >> 4]; txt[j++] = hx[d[i] & 0xF]; }
+    txt[j++] = '-';
+    for (i = 10; i < 16; i++) { txt[j++] = hx[d[i] >> 4]; txt[j++] = hx[d[i] & 0xF]; }
+    txt[j] = 0;
+    return txt;
+}
+
+/* unsigned int -> heap decimal string */
+static char *udec_alloc(unsigned long long v)
+{
+    char tmp[24];
+    char *txt;
+    unsigned int tn = 0, w = 0;
+    if (v == 0) tmp[tn++] = '0';
+    else while (v && tn < 23) { tmp[tn++] = (char)('0' + (v % 10)); v /= 10; }
+    txt = (char *)xmalloc(tn + 1);
+    if (!txt) return NULL;
+    while (tn) txt[w++] = tmp[--tn];
+    txt[w] = 0;
+    return txt;
+}
+
+/* PLP value ((MAX) types): 8-byte total length (0 = NULL), then chunks of
+ * 4-byte length + data, terminated by a 0-length chunk. Text is bounded
+ * (128 KB) to keep the heap profile sane inside the beacon. */
+static int parse_plp_value(const unsigned char *p, size_t avail, const tds_col *col,
+                           char **out, size_t *consumed)
+{
+    const size_t text_cap = 128 * 1024;
+    size_t i = 0, w = 0;
+    unsigned int k;
+    unsigned long long total = 0;
+    char *txt;
+
+    if (avail < 8) return TDS_ERR_PROTOCOL;
+    for (k = 0; k < 8; k++) total |= ((unsigned long long)p[k]) << (8 * k);
+    i = 8;
+    if (total == 0) { *out = NULL; *consumed = i; return TDS_OK; }   /* NULL */
+
+    /* walk the chunks; render only what fits the text cap */
+    txt = (char *)xmalloc(text_cap + 1);
+    if (!txt) return TDS_ERR_MEMORY;
+
+    for (;;) {
+        unsigned long cl;
+        if (i + 4 > avail) { xfree(txt); return TDS_ERR_PROTOCOL; }
+        cl = get_le32(p + i); i += 4;
+        if (cl == 0) break;                    /* terminator */
+        if (i + cl > avail) { xfree(txt); return TDS_ERR_PROTOCOL; }
+        if (col->type == 0xE7 || col->type == 0xEF) {          /* nvarchar(max): UTF-16 */
+            unsigned int n = cl / 2, c;
+            for (c = 0; c < n; c++) {
+                unsigned short ch = get_le16(p + i + 2 * c);
+                if (w >= text_cap) break;
+                if (ch >= 32 && ch < 127) txt[w++] = (char)ch;
+                else if (w && txt[w - 1] != ' ') txt[w++] = ' ';
+            }
+        } else if (col->type == 0xA7 || col->type == 0xAF) {   /* varchar(max): raw */
+            unsigned int c;
+            for (c = 0; c < cl; c++) {
+                if (w >= text_cap) break;
+                txt[w++] = (char)p[i + c];
+            }
+        } else if (w == 0) {                                   /* binary(max): hex head only */
+            unsigned int head = (cl > 16) ? 16 : (unsigned int)cl;
+            char *hex = hex_alloc(p + i, head);
+            if (!hex) { xfree(txt); return TDS_ERR_MEMORY; }
+            xmemcpy(txt, hex, xstrlen(hex));
+            w = xstrlen(hex);
+            xfree(hex);
+        }
+        i += cl;
+    }
+    txt[w] = 0;
+    *out = txt;
+    *consumed = i;
+    return TDS_OK;
+}
+
+/* ROW (0xD1): per column —
+ *   - 2-byte length-prefixed families (var/char/binary): 0xFFFF = NULL
+ *   - 1-byte length-prefixed "N" types (INTN/BITN/FLOATN/MONEYN/DATETIMEN/
+ *     DECIMALN/NUMERICN/GUID): 0 = NULL
+ *   - fixed types (INT8/INT4/INT2/INT1/BIT/DATETIME/DATETIME4): raw bytes
+ * NBCROW (0xD2) callers pass a null bitmap: 1 bit per column, 1 = NULL
+ * (LSB-first); those columns carry no value bytes at all.
  * The row callback (if set) fires per parsed row; cells hold the LAST row
  * after the batch completes. */
 static int parse_row(const unsigned char *p, size_t avail, const tds_meta *meta,
-                     tds_result *res, tds_row_cb row_cb, size_t *consumed)
+                     tds_result *res, tds_row_cb row_cb, size_t *consumed,
+                     const unsigned char *nullbits)
 {
     size_t i = 0;
     unsigned int ci;
     for (ci = 0; ci < meta->ncols; ci++) {
         unsigned char ty = meta->cols[ci].type;
+        if (nullbits && ((nullbits[ci >> 3] >> (ci & 7)) & 1)) {
+            set_cell(res, ci, NULL);
+            continue;
+        }
         if (ty == 0xA7 || ty == 0xE7 || ty == 0xAF || ty == 0xEF ||
-            ty == 0xAD || ty == 0xA5) {                    /* len-prefixed families */
+            ty == 0xAD || ty == 0xA5) {                    /* 2-byte len-prefixed families */
             char *txt = NULL;
+            if (meta->cols[ci].plp) {
+                /* (MAX) type: PLP chunked value instead of the 2-byte length */
+                size_t used = 0;
+                int rc = parse_plp_value(p + i, avail - i, &meta->cols[ci], &txt, &used);
+                if (rc != TDS_OK) return rc;
+                set_cell(res, ci, txt);
+                i += used;
+                continue;
+            }
             if (i + 2 > avail) return TDS_ERR_PROTOCOL;
             unsigned short dl = get_le16(p + i); i += 2;
             if (dl == 0xFFFF) {                            /* NULL */
@@ -849,25 +987,60 @@ static int parse_row(const unsigned char *p, size_t avail, const tds_meta *meta,
             if (!txt) return TDS_ERR_MEMORY;
             set_cell(res, ci, txt);
             i += dl;
-        } else if (ty == 0x26 || ty == 0x68 || ty == 0x7F ||
-                   ty == 0x38 || ty == 0x34 || ty == 0x30 || ty == 0x3B) {   /* small ints */
-            unsigned int nb = meta->cols[ci].fixed ? meta->cols[ci].fixed : 1;
+        } else if (ty == 0x26 || ty == 0x68 || ty == 0x6D ||
+                   ty == 0x6E || ty == 0x6F || ty == 0x6A || ty == 0x6C ||
+                   ty == 0x28 || ty == 0x29 || ty == 0x2A || ty == 0x2B ||
+                   ty == 0x2F || ty == 0x27 || ty == 0x2D || ty == 0x25) {
+            /* 1-byte length-prefixed types (INTN/BITN/FLOATN/MONEYN/DATETIMEN/
+             * DECIMALN/NUMERICN/DATEN/TIMEN/DATETIME2N/DATETIMEOFFSN and the
+             * legacy char/varchar/binary): length 0 = NULL */
+            char *txt = NULL;
+            if (i + 1 > avail) return TDS_ERR_PROTOCOL;
+            unsigned int nb = p[i++];
+            if (nb == 0) {
+                set_cell(res, ci, NULL);
+                continue;
+            }
             if (i + nb > avail) return TDS_ERR_PROTOCOL;
-            unsigned long long v = 0;
-            unsigned int k;
-            for (k = 0; k < nb && k < 8; k++) v |= ((unsigned long long)p[i + k]) << (8 * k);
-            char tmp[24];
-            unsigned int tn = 0, w = 0;
-            if (v == 0) tmp[tn++] = '0';
-            else while (v && tn < 23) { tmp[tn++] = (char)('0' + (v % 10)); v /= 10; }
-            char *txt = (char *)xmalloc(tn + 1);
+            if (ty == 0x26 || ty == 0x68) {                /* integer types: decimal text */
+                unsigned long long v = 0;
+                unsigned int k;
+                for (k = 0; k < nb && k < 8; k++) v |= ((unsigned long long)p[i + k]) << (8 * k);
+                txt = udec_alloc(v);
+            } else {
+                txt = hex_alloc(p + i, nb);                /* opaque (datetime/decimal/float/legacy) */
+            }
             if (!txt) return TDS_ERR_MEMORY;
-            while (tn) txt[w++] = tmp[--tn];
-            txt[w] = 0;
             set_cell(res, ci, txt);
             i += nb;
-        } else if (ty == 0x24 || ty == 0x3D || ty == 0x3A ||
-                   ty == 0x6F || ty == 0x6A || ty == 0x1C) {   /* opaque fixed-size types */
+        } else if (ty == 0x24) {
+            /* GUID is a BYTELEN_TYPE on the wire too: length byte (0 = NULL,
+             * 0x10 = 16 raw bytes), despite MS-TDS prose calling it fixed */
+            char *txt = NULL;
+            if (i + 1 > avail) return TDS_ERR_PROTOCOL;
+            unsigned int nb = p[i++];
+            if (nb == 0) {
+                set_cell(res, ci, NULL);
+                continue;
+            }
+            if (nb != 16 || i + 16 > avail) return TDS_ERR_PROTOCOL;
+            txt = guid_alloc(p + i);
+            if (!txt) return TDS_ERR_MEMORY;
+            set_cell(res, ci, txt);
+            i += 16;
+        } else if (ty == 0x7F || ty == 0x38 || ty == 0x34 ||
+                   ty == 0x30 || ty == 0x32) {             /* fixed ints/BIT, no length byte */
+            unsigned int nb = meta->cols[ci].fixed ? meta->cols[ci].fixed : 1;
+            unsigned long long v = 0;
+            unsigned int k;
+            if (i + nb > avail) return TDS_ERR_PROTOCOL;
+            for (k = 0; k < nb && k < 8; k++) v |= ((unsigned long long)p[i + k]) << (8 * k);
+            char *txt = udec_alloc(v);
+            if (!txt) return TDS_ERR_MEMORY;
+            set_cell(res, ci, txt);
+            i += nb;
+        } else if (ty == 0x3D || ty == 0x3A || ty == 0x3B || ty == 0x3E ||
+                   ty == 0x3C || ty == 0x7A) {             /* fixed datetime/money/float: opaque */
             unsigned int nb = meta->cols[ci].fixed ? meta->cols[ci].fixed : 1;
             if (i + nb > avail) return TDS_ERR_PROTOCOL;
             char *txt = hex_alloc(p + i, nb);
@@ -883,6 +1056,28 @@ static int parse_row(const unsigned char *p, size_t avail, const tds_meta *meta,
     return TDS_OK;
 }
 
+/* Debug aid: dump a rejected META/ROW payload (first 512 bytes) so the
+ * exact wire bytes the server sent are visible in operator output. */
+static void token_hexdump(const char *label, const unsigned char *p, size_t n)
+{
+    unsigned int shown = (n > 512) ? 512 : (unsigned int)n;
+    char line[52];
+    unsigned int k;
+    static const char hx[] = "0123456789abcdef";
+
+    for (k = 0; k < shown; k += 16) {
+        unsigned int j, w = 0;
+        unsigned int m = (shown - k > 16) ? 16 : shown - k;
+        for (j = 0; j < m; j++) {
+            line[w++] = hx[p[k + j] >> 4];
+            line[w++] = hx[p[k + j] & 0xF];
+            line[w++] = ' ';
+        }
+        line[w] = 0;
+        BeaconPrintf(CALLBACK_ERROR, "[!] %s[+%02x] %s", label, k, line);
+    }
+}
+
 /* Walk a TABULAR token stream until the final DONE* (DONE with the
  * more-results flag 0x100 continues into the next result set). */
 static int parse_tokens(tds_conn *c, const buf *msg, tds_meta *meta, tds_result *res, tds_row_cb row_cb)
@@ -893,13 +1088,35 @@ static int parse_tokens(tds_conn *c, const buf *msg, tds_meta *meta, tds_result 
     while (i < msg->len) {
         unsigned char tok = msg->data[i++];
         switch (tok) {
+        case TDS_TOK_RETURNSTATUS: {
+            /* 0x79: RETVAL of an EXEC — 4 raw status bytes, NO length prefix */
+            if (i + 4 > msg->len) {
+                tds_fail(c, "short RETURNSTATUS token");
+                token_hexdump("rstat", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
+            i += 4;
+            break;
+        }
         case TDS_TOK_ERROR:
         case TDS_TOK_INFO: {
-            if (i + 2 > msg->len) return TDS_ERR_PROTOCOL;
+            if (i + 2 > msg->len) {
+                tds_fail(c, "short ERROR/INFO token");
+                token_hexdump("msg", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
             unsigned short tl = get_le16(msg->data + i);
-            if ((size_t)tl > msg->len - i - 2) return TDS_ERR_PROTOCOL;
+            if ((size_t)tl > msg->len - i - 2) {
+                tds_fail(c, "bad ERROR/INFO length");
+                token_hexdump("msg", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
             tds_msg *m = parse_msg_token(msg->data + i + 2, tl);
-            if (!m) return TDS_ERR_PROTOCOL;
+            if (!m) {
+                tds_fail(c, "bad ERROR/INFO payload");
+                token_hexdump("msg", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
             if (tok == TDS_TOK_ERROR) { m->next = res->errors; res->errors = m; }
             else { m->next = res->infos; res->infos = m; }
             i += 2 + tl;                     /* past Length word + payload */
@@ -908,21 +1125,54 @@ static int parse_tokens(tds_conn *c, const buf *msg, tds_meta *meta, tds_result 
         case TDS_TOK_COLMETADATA: {
             size_t used = 0;
             int rc = parse_colmetadata(msg->data + i, msg->len - i, meta, &used);
-            if (rc != TDS_OK) { tds_fail(c, "unsupported column metadata"); return rc; }
+            if (rc != TDS_OK) {
+                tds_fail(c, "unsupported column metadata");
+                token_hexdump("meta", msg->data + i, msg->len - i);
+                return rc;
+            }
             i += used;
             break;
         }
         case TDS_TOK_ROW: {
             size_t used = 0;
-            int rc = parse_row(msg->data + i, msg->len - i, meta, res, row_cb, &used);
-            if (rc != TDS_OK) { tds_fail(c, "row parse failed"); return rc; }
+            int rc = parse_row(msg->data + i, msg->len - i, meta, res, row_cb, &used, NULL);
+            if (rc != TDS_OK) {
+                tds_fail(c, "row parse failed");
+                token_hexdump("row", msg->data + i, msg->len - i);
+                return rc;
+            }
             i += used;
+            break;
+        }
+        case TDS_TOK_NBCROW: {
+            /* NULL-bitmap row: ceil(ncols/8) bitmap bytes, then only the
+             * non-NULL values. SQL Server uses this whenever a row has NULLs. */
+            size_t used = 0;
+            unsigned int nbytes = (meta->ncols + 7) / 8;
+            int rc;
+            if (meta->ncols == 0 || i + nbytes > msg->len) {
+                tds_fail(c, "short NBCROW bitmap");
+                token_hexdump("nbc", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
+            rc = parse_row(msg->data + i + nbytes, msg->len - i - nbytes, meta, res,
+                           row_cb, &used, msg->data + i);
+            if (rc != TDS_OK) {
+                tds_fail(c, "nbcrow parse failed");
+                token_hexdump("nbc", msg->data + i, msg->len - i);
+                return rc;
+            }
+            i += nbytes + used;
             break;
         }
         case TDS_TOK_DONE:
         case TDS_TOK_DONEPROC:
         case TDS_TOK_DONEINPROC: {
-            if (i + 12 > msg->len) return TDS_ERR_PROTOCOL;
+            if (i + 12 > msg->len) {
+                tds_fail(c, "short DONE token");
+                token_hexdump("done", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
             unsigned int status = get_le16(msg->data + i); i += 2;
             i += 2;                          /* CurCmd */
             unsigned long long rcnt = 0;
@@ -935,17 +1185,36 @@ static int parse_tokens(tds_conn *c, const buf *msg, tds_meta *meta, tds_result 
             return TDS_OK;
         }
         case TDS_TOK_LOGINACK: {
-            if (i + 2 > msg->len) return TDS_ERR_PROTOCOL;
+            if (i + 2 > msg->len) {
+                tds_fail(c, "short LOGINACK token");
+                token_hexdump("lgn", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
             unsigned short tl = get_le16(msg->data + i);
-            if ((size_t)tl > msg->len - i - 2) return TDS_ERR_PROTOCOL;
+            if ((size_t)tl > msg->len - i - 2) {
+                tds_fail(c, "bad LOGINACK length");
+                token_hexdump("lgn", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
             if (c) c->login_ok = 1;
             i += 2 + tl;
             break;
         }
         default: {
-            if (i + 2 > msg->len) return TDS_ERR_PROTOCOL;
+            /* length-prefixed tokens (ENVCHANGE etc.): Length excludes the
+             * 2 length bytes. RETURNSTATUS is handled above precisely because
+             * it does NOT belong here. */
+            if (i + 2 > msg->len) {
+                tds_fail(c, "short unknown token");
+                token_hexdump("unk", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
             unsigned short tl = get_le16(msg->data + i);
-            if ((size_t)tl > msg->len - i - 2) return TDS_ERR_PROTOCOL;
+            if ((size_t)tl > msg->len - i - 2) {
+                tds_fail(c, "bad unknown-token length");
+                token_hexdump("unk", msg->data + i, msg->len - i);
+                return TDS_ERR_PROTOCOL;
+            }
             i += 2 + tl;
             break;
         }
@@ -1107,8 +1376,12 @@ int tds_sqlbatch(tds_conn *c, const unsigned short *sql, tds_result **out, tds_r
 
     rc = parse_tokens(c, &msg, &meta, res, row_cb);
     buf_free(&msg);
-    if (rc != TDS_OK) { tds_result_free(res); return rc; }
 
-    *out = res;                                /* always — errors readable in res */
+    /* *out is ALWAYS set — even when token parsing fails mid-stream, the
+     * ERROR/INFO tokens parsed up to that point stay readable (the caller
+     * prints them, then frees). Swallowing them turns a named SQL error
+     * into an anonymous protocol failure. */
+    *out = res;
+    if (rc != TDS_OK) return rc;
     return (res->errors != NULL) ? TDS_ERR_SQLERROR : TDS_OK;
 }

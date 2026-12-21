@@ -28,10 +28,17 @@ The WSUS database backend matters for positioning:
 | Action | Status | What it does |
 |---|---|---|
 | `locate` | **working** | Dumps WSUS server config (DB backend, content dir) + this host's WU client policy (WUServer URL, HTTP/HTTPS, UseWUServer) |
-| `create` | in progress | Inject a "malicious update" (MS-signed payload + command) into SUSDB |
-| `approve` | in progress | Create target group, add victim, approve the update |
-| `check` | in progress | Status of injected updates |
-| `delete` | in progress | Roll back injected updates, remove group |
+| `test` | **working** | TDS handshake + `SELECT @@VERSION` over the WID pipe |
+| `query` | **working** | Arbitrary T-SQL against the local WID pipe |
+| `create` | **lab-pending** | Stages a payload into the WSUS content tree and injects a fake update (inner CommandLineInstallation update + bundle) into SUSDB; prints the bundle UpdateID |
+| `approve` | **lab-pending** | Looks up/creates a target group, adds the victim, approves the update (`spDeployUpdate`) |
+| `check` | **lab-pending** | Deployment status of an injected update (`tbUpdateStatusPerComputer` state) |
+| `delete` | **lab-pending** | Declines + deletes the update, removes victim from group, deletes group + staged payload file |
+
+"lab-pending" = implemented and smoke-tested against the TrustedSec COFF
+harness (dispatch, arg parsing, staging/hashing against reference vectors),
+but the SUSDB statement sequences still need end-to-end validation on a real
+WSUS server (see `docs/DESIGN.md`).
 
 Usage: `wsusbof <action> [args]` — see the BOF's own usage output.
 
@@ -42,6 +49,7 @@ Requires mingw-w64:
 ```sh
 make            # -> wsusbof.x64.o (add ARCH=x86 if you have the i686 toolchain)
 make check      # objdump gate: no CRT symbols, no .bss, sane relocations
+make unittest   # native unit tests: b64/guid/html-encode/file hashing vs reference vectors
 make adaptix    # copy the object beside adaptix/wsusbof.axs
 python3 -m unittest discover -s tests -v  # offline TDS regressions
 ```

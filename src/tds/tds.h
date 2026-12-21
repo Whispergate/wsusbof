@@ -78,8 +78,9 @@ typedef struct tds_result {
     tds_msg *infos;      /* INFO tokens */
     unsigned int done_status;   /* DONE flags: 0x02 = error, 0x01 = more */
     unsigned long row_count;    /* from DONE(DONEPROC) if provided */
-    char *cells[16];            /* last row's values as ANSI text; NULL if
-                                 * a column is NULL or absent. */
+    char *cells[32];            /* last row's values as ANSI text; NULL if
+                                 * a column is NULL or absent. 32 = widest
+                                 * SUSDB result set (spGetComputerTargetByName) */
 } tds_result;
 
 /* Called once per parsed row (streaming). res->cells holds that row's
