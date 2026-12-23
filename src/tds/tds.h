@@ -62,8 +62,7 @@
 
 typedef struct tds_conn tds_conn;
 
-/* Result of a batch: we only surface errors/infos, DONE status, and
- * (later, for `check`) rows as raw text. */
+/* Result of a batch: errors/infos, DONE status, rows as raw text. */
 typedef struct tds_msg {
     int   severity;      /* 0 = info, >0 = error class */
     int   state;
@@ -79,8 +78,7 @@ typedef struct tds_result {
     unsigned int done_status;   /* DONE flags: 0x02 = error, 0x01 = more */
     unsigned long row_count;    /* from DONE(DONEPROC) if provided */
     char *cells[32];            /* last row's values as ANSI text; NULL if
-                                 * a column is NULL or absent. 32 = widest
-                                 * SUSDB result set (spGetComputerTargetByName) */
+                                 * a column is NULL or absent. */
 } tds_result;
 
 /* Called once per parsed row (streaming). res->cells holds that row's
@@ -88,11 +86,12 @@ typedef struct tds_result {
 typedef void (*tds_row_cb)(tds_result *res, unsigned int ncols);
 
 /* ---- lifecycle ----
- * Transports: local WID named pipe (CreateFile, no winsock) or TCP
- * (winsock) for full SQL Server instances. SSPI (NTLM) via secur32 DFR.
+ * Transports: local WID named pipe (CreateFile, no winsock). TCP for full
+ * SQL Server instances is planned but not implemented yet.
+ * SSPI (NTLM) via secur32 DFR.
  */
 int  tds_connect_pipe(const char *pipename, const char *database, tds_conn **out);
-int  tds_connect_tcp(const char *host, unsigned short port, const char *database, tds_conn **out);
+/* int tds_connect_tcp(...) — planned (full SQL Server / TCP), not implemented */
 void tds_close(tds_conn *c);
 const char *tds_last_error(tds_conn *c);
 
